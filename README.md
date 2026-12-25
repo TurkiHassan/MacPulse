@@ -2,7 +2,7 @@
 
 <p align="center">
   <strong>تطبيق macOS خفيف ومفتوح المصدر يعرض ما يستهلك الذاكرة والقرص، ويوقف سيرفرات MCP، وينظّف بأمان</strong><br/>
-  <em>Lightweight (16–33 MB RAM) native SwiftUI menu bar monitor, MCP watchdog, disk map, safe dev/AI cache cleaner, and optional read-only AI risk advisor for Apple Silicon Macs.</em>
+  <em>Lightweight (~16 MB RAM idle, ~50 MB in use) native SwiftUI menu bar monitor, MCP watchdog, disk map, safe dev/AI cache cleaner, and optional read-only AI risk advisor for Apple Silicon Macs.</em>
 </p>
 
 ---
@@ -11,7 +11,7 @@
 
 صُمّم **MacPulse** خصيصاً لأجهزة ماك (وخصوصاً 8 GB RAM) ولمطوري أدوات الذكاء الاصطناعي (Claude Desktop، Claude CLI، T3 Code، Codex، Xcode):
 
-- **خفيف (~2 MB حجم التطبيق، 16–33 MB رام):** مبني بـ Swift 6 / SwiftUI الأصلي بدون Electron أو أي مكتبات خارجية، ويستخدم واجهات Mach و `proc_pid_rusage` مباشرة.
+- **خفيف (~2 MB حجم التطبيق، ~16 MB رام في الخمول ونحو 50 MB بعد فتح النافذة):** مبني بـ Swift 6 / SwiftUI الأصلي بدون Electron أو أي مكتبات خارجية، ويستخدم واجهات Mach و `proc_pid_rusage` مباشرة.
 - **مراقب حي من شريط القائمة:** خلاصة بجملة واحدة، واتجاه الذاكرة في آخر 20 دقيقة، والذاكرة المضغوطة والـ Swap، وأكبر المستهلكين.
 - **مراقب سيرفرات MCP:** يجمّع السيرفرات حسب السيرفر المنطقي والعميل الأب (Claude Desktop / Claude CLI / T3 Code / Codex / Antigravity) ليكشف النسخ المكررة التي تستنزف الرام.
 - **إيقاف وإغلاق بعد التأكيد:** يوقف سيرفر MCP بـ `SIGTERM` بعد التحقق من هوية العملية (PID ووقت بدئها)، ويغلق التطبيقات إغلاقًا عاديًا يتيح حفظ العمل. لا يغلق أساسيات macOS ولا يفرض الإيقاف.
@@ -31,7 +31,7 @@
 
 ## Features (English)
 
-- **Native & Light (~2 MB app, 16–33 MB RAM):** Pure Swift 6 + SwiftUI (`MenuBarExtra`) with Mach VM, `sysctl`, and `proc_pid_rusage` (no Electron, no third-party dependencies).
+- **Native & Light (~2 MB app, ~16 MB RAM idle, ~50 MB in use):** Pure Swift 6 + SwiftUI (`MenuBarExtra`) with Mach VM, `sysctl`, and `proc_pid_rusage` (no Electron, no third-party dependencies).
 - **MCP Watchdog:** Groups active MCP servers by logical server and owning host app (`Claude Desktop`, `Claude CLI`, `T3 Code`, `Codex`, `Antigravity`) plus top memory apps including iOS Simulator.
 - **Stop and quit, with confirmation:** Stops an MCP server with `SIGTERM` after checking each process by PID and start time. Quits apps the normal way, so they can still ask to save. Never force-kills, and never quits macOS essentials.
 - **Disk map (view only):** The largest folders across projects, apps, Xcode, caches and AI tools. Desktop, Documents, Downloads and media folders are never scanned.
