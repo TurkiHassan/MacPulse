@@ -13,6 +13,59 @@ struct StatusBanner: Sendable {
     let message: String
 }
 
+/// Everything that changes the Mac goes through one of these and waits for an explicit confirmation.
+enum PendingAction: Sendable {
+    case clean
+    case stopMCP(MCPGroupUsage)
+    case quitApp(AppMemoryUsage)
+    case eraseSimulator(SimDevice)
+}
+
+struct UsagePoint: Sendable {
+    let date: Date
+    let ramPercent: Double
+    let swapBytes: UInt64
+}
+
+/// One row of "who is using memory": an app or an MCP server group.
+struct MemoryConsumer: Identifiable {
+    enum Kind {
+        case app(AppMemoryUsage)
+        case mcp(MCPGroupUsage)
+    }
+
+    let kind: Kind
+    let canStop: Bool
+
+    var id: String {
+        switch kind {
+        case .app(let app): return "app.\(app.id)"
+        case .mcp(let group): return "mcp.\(group.id)"
+        }
+    }
+
+    var name: String {
+        switch kind {
+        case .app(let app): return app.name
+        case .mcp(let group): return group.name
+        }
+    }
+
+    var memoryMB: Double {
+        switch kind {
+        case .app(let app): return app.memoryMB
+        case .mcp(let group): return group.memoryMB
+        }
+    }
+}
+
+struct Verdict {
+    enum Level { case good, warning, critical }
+    let level: Level
+    let title: String
+    let detail: String
+}
+
 @MainActor
 final class AppState: ObservableObject {
     @Published var language: AppLanguage
@@ -23,8 +76,18 @@ final class AppState: ObservableObject {
     @Published var isScanningProcesses = false
     @Published var isScanningDisk = false
     @Published var isCleaning = false
-    @Published var showCleanConfirmation = false
-    @Published var statusBanner: StatusBanner?
+    @Published var pendingAction: PendingAction?
+    @Published var busyIDs: Set<String> = []
+    @Published var statusBanner: StatusBanner? {
+        didSet { scheduleBannerDismissal() }
+    }
+    @Published var consumers: [MemoryConsumer] = []
+    @Published var history: [UsagePoint] = []
+    @Published var diskMap: DiskMap?
+    @Published var diskScanProgress: Double?
+    @Published var simulators: [SimDevice] = []
+    /// Shown for information only. See `ModelLibrary`.
+    @Published var models: [ModelFolder] = []
     @Published var scheduleStatus: ScheduleStatus
     @Published var autoCleanEnabled: Bool
     @Published var frequency: AutoCleanFrequency
@@ -45,7 +108,8 @@ final class AppState: ObservableObject {
     @Published var showAISettings = false
 
     private var timer: Timer?
-    private var previousSwapBytes: UInt64?
+    private var bannerTask: Task<Void, Never>?
+    private var diskScanTask: Task<Void, Never>?
     private var lastDiskScanDate: Date?
     private var hasInitializedSelection = false
     private var scanGeneration: UInt64 = 0
@@ -58,7 +122,8 @@ final class AppState: ObservableObject {
         self.language = savedLang
         let initialSnap = SystemMetrics.collectQuickSnapshot()
         self.snapshot = initialSnap
-        self.previousSwapBytes = initialSnap.swapUsedBytes
+        self.history = [UsagePoint(date: initialSnap.timestamp, ramPercent: initialSnap.ramUsedPercent, swapBytes: initialSnap.swapUsedBytes)]
+        self.diskMap = DiskMapScanner.loadCached()
 
         let sched = ScheduleManager.inspectScheduleStatus()
         self.scheduleStatus = sched
@@ -73,12 +138,13 @@ final class AppState: ObservableObject {
         self.aiModel = Self.migratedModelID(for: savedProvider)
         self.aiBaseURL = UserDefaults.standard.string(forKey: "macpulse.ai.url.\(savedProvider.rawValue)") ?? ""
 
-        // Pure Mach/sysctl 60-second timer (0 subprocesses!)
-        timer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: true) { [weak self] _ in
+        // Mach/sysctl calls only, no subprocesses: cheap enough to draw the last 20 minutes
+        timer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.refreshQuickMetrics()
             }
         }
+        timer?.tolerance = 5
     }
 
     private static func migratedModelID(for provider: AIProvider) -> String {
@@ -208,10 +274,226 @@ final class AppState: ObservableObject {
     }
 
     func refreshQuickMetrics() {
-        let prev = previousSwapBytes
-        let snap = SystemMetrics.collectQuickSnapshot(previousSwapBytes: prev)
+        // Swap growth is judged over the last minute, however often the popover is opened
+        let minuteAgo = Date().addingTimeInterval(-65)
+        let reference = history.first { $0.date >= minuteAgo } ?? history.last
+        record(SystemMetrics.collectQuickSnapshot(previousSwapBytes: reference?.swapBytes))
+    }
+
+    private func record(_ snap: SystemSnapshot) {
         snapshot = snap
-        previousSwapBytes = snap.swapUsedBytes
+        let start = snap.timestamp.addingTimeInterval(-20 * 60)
+        history = history.filter { $0.date >= start }
+            + [UsagePoint(date: snap.timestamp, ramPercent: snap.ramUsedPercent, swapBytes: snap.swapUsedBytes)]
+    }
+
+    var verdict: Verdict {
+        let l = l10n
+        let top = consumers.first.map {
+            l.t("أكبر مستهلك: \($0.name)، \(l.mb($0.memoryMB))", "Largest consumer: \($0.name), \(l.mb($0.memoryMB))")
+        }
+        if snapshot.pressureLevel == .critical {
+            return Verdict(level: .critical, title: l.t("الذاكرة ممتلئة", "Memory is full"), detail: top ?? "")
+        }
+        if snapshot.isDiskLow {
+            return Verdict(
+                level: snapshot.diskFreeGB < 8 ? .critical : .warning,
+                title: l.t("القرص يوشك أن يمتلئ", "Disk is almost full"),
+                detail: l.t("بقي \(l.bytes(snapshot.diskFreeBytes)) فقط", "Only \(l.bytes(snapshot.diskFreeBytes)) left")
+            )
+        }
+        if snapshot.isMemoryStressed {
+            return Verdict(level: .warning, title: l.t("الذاكرة تحت الضغط", "Memory is under pressure"), detail: top ?? "")
+        }
+        if let audit = processAudit, audit.isMCPBloated {
+            return Verdict(
+                level: .warning,
+                title: l.t("سيرفرات MCP كثيرة", "Many MCP servers running"),
+                detail: "\(l.servers(audit.totalMCPServerCount, of: "MCP")) · \(l.mb(audit.totalMCPMemoryMB))"
+            )
+        }
+        return Verdict(
+            level: .good,
+            title: l.t("جهازك مرتاح", "Your Mac is fine"),
+            detail: l.t("لا ضغط على الذاكرة، والقرص فيه متسع", "No memory pressure, and the disk has room")
+        )
+    }
+
+    private func scheduleBannerDismissal() {
+        bannerTask?.cancel()
+        guard statusBanner?.kind == .success else { return }
+        bannerTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.statusBanner = nil
+        }
+    }
+
+    private func apply(_ audit: ProcessAuditSnapshot) {
+        processAudit = audit
+        consumers = (audit.topApps.map { app in
+            MemoryConsumer(kind: .app(app), canStop: app.bundlePath.map(ProcessControl.canQuit(bundlePath:)) ?? false)
+        } + audit.mcpGroups.map { MemoryConsumer(kind: .mcp($0), canStop: !$0.processes.isEmpty) })
+            .sorted { $0.memoryMB > $1.memoryMB }
+    }
+
+    // MARK: - Confirmed actions
+
+    func confirmPendingAction() {
+        guard let action = pendingAction else { return }
+        pendingAction = nil
+        switch action {
+        case .clean: runConfirmedCleanup()
+        case .stopMCP(let group): stopMCP(group)
+        case .quitApp(let app): quitApp(app)
+        case .eraseSimulator(let device): eraseSimulator(device)
+        }
+    }
+
+    private func stopMCP(_ group: MCPGroupUsage) {
+        let id = "mcp.\(group.id)"
+        guard busyIDs.insert(id).inserted else { return }
+        Task.detached(priority: .userInitiated) {
+            let result = ProcessControl.stopMCPGroup(group)
+            // Clients often start a fresh copy at once, so look again before claiming success
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            let audit = SystemMetrics.collectProcessAudit()
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.busyIDs.remove(id)
+                self.apply(audit)
+                self.refreshQuickMetrics()
+                let l = self.l10n
+                let returned = audit.mcpGroups.first { $0.id == group.id }
+                if result.signalled == 0 {
+                    self.statusBanner = StatusBanner(kind: .warning, message: l.t("تغيّرت عمليات \(group.name) قبل الإيقاف، فلم أوقف شيئًا", "\(group.name) changed before it could be stopped, so nothing was stopped"))
+                } else if !result.survivors.isEmpty {
+                    self.statusBanner = StatusBanner(kind: .warning, message: l.t("لم يستجب \(group.name) لطلب الإيقاف", "\(group.name) did not respond to the stop request"))
+                } else if let returned {
+                    let host = returned.clients.joined(separator: "، ")
+                    self.statusBanner = StatusBanner(kind: .warning, message: l.t("توقف \(group.name) ثم أعاد \(host) تشغيله", "\(group.name) stopped, then \(host) started it again"))
+                } else {
+                    self.statusBanner = StatusBanner(kind: .success, message: l.t("توقف \(group.name)، وكان يستهلك \(l.mb(group.memoryMB))", "\(group.name) stopped. It was using \(l.mb(group.memoryMB))"))
+                }
+            }
+        }
+    }
+
+    private func quitApp(_ app: AppMemoryUsage) {
+        let id = "app.\(app.id)"
+        guard let path = app.bundlePath, busyIDs.insert(id).inserted else { return }
+        Task {
+            let result = await ProcessControl.quitApp(bundlePath: path)
+            busyIDs.remove(id)
+            let l = l10n
+            switch result {
+            case .quit:
+                statusBanner = StatusBanner(kind: .success, message: l.t("أُغلق \(app.name)، وكان يستهلك \(l.mb(app.memoryMB))", "\(app.name) quit. It was using \(l.mb(app.memoryMB))"))
+            case .stillOpen:
+                statusBanner = StatusBanner(kind: .warning, message: l.t("ما زال \(app.name) مفتوحًا. ربما ينتظر ردك على نافذة حفظ", "\(app.name) is still open. It may be waiting for you to save"))
+            case .notRunning:
+                statusBanner = StatusBanner(kind: .success, message: l.t("\(app.name) مغلق بالفعل", "\(app.name) is already closed"))
+            case .protected:
+                statusBanner = StatusBanner(kind: .warning, message: l.t("\(app.name) من أساسيات macOS ولا يُغلق من هنا", "\(app.name) is part of macOS and is not closed from here"))
+            }
+            refreshOverview()
+        }
+    }
+
+    private func eraseSimulator(_ device: SimDevice) {
+        guard busyIDs.insert(device.id).inserted else { return }
+        let lang = language
+        Task.detached(priority: .userInitiated) {
+            let before = SystemMetrics.collectQuickSnapshot().diskFreeBytes
+            let result = SimulatorService.erase(device)
+            let devices = SimulatorService.devices()
+            let snap = SystemMetrics.collectQuickSnapshot()
+            let l = L10n(lang: lang)
+            let label = l.t("محاكي \(device.name)", "Simulator \(device.name)")
+            var freed: UInt64 = 0
+            var errors: [String] = []
+            var skipped: [String] = []
+            switch result {
+            case .erased(let bytes): freed = bytes
+            case .notShutDown: skipped = [label]
+            case .failed(let reason): errors = ["\(label): \(reason)"]
+            }
+            CleanerEngine.appendStructuredLog(result: CleanResult(
+                estimatedFreedBytes: freed,
+                actualDiskDeltaBytes: Int64(snap.diskFreeBytes) - Int64(before),
+                cleanedNames: errors.isEmpty && skipped.isEmpty ? [label] : [],
+                skippedNames: skipped,
+                errors: errors
+            ), mode: "SIM-ERASE")
+            let freedBytes = freed
+            let logs = CleanerEngine.readRecentLogRecords()
+
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.busyIDs.remove(device.id)
+                self.simulators = devices
+                self.recentLogs = logs
+                self.refreshQuickMetrics()
+                switch result {
+                case .erased:
+                    self.subtractFromDiskMap(freedBytes, path: "\(CleanerEngine.homeDir)/Library/Developer/CoreSimulator")
+                    self.statusBanner = StatusBanner(kind: .success, message: l.t("مُسحت بيانات \(device.name)، وتحرر \(l.bytes(freedBytes))", "\(device.name) was erased, freeing \(l.bytes(freedBytes))"))
+                case .notShutDown:
+                    self.statusBanner = StatusBanner(kind: .warning, message: l.t("\(device.name) يعمل الآن. أغلقه ثم أعد المحاولة", "\(device.name) is running. Shut it down, then try again"))
+                case .failed(let reason):
+                    self.statusBanner = StatusBanner(kind: .error, message: l.t("تعذّر مسح \(device.name) (\(reason))", "Could not erase \(device.name) (\(reason))"))
+                }
+            }
+        }
+    }
+
+    // MARK: - Disk map (read-only)
+
+    func openDiskTab() {
+        Task.detached(priority: .utility) {
+            let devices = SimulatorService.devices()
+            await MainActor.run { [weak self] in self?.simulators = devices }
+        }
+        if let map = diskMap, Date().timeIntervalSince(map.scannedAt) < 24 * 3600 { return }
+        startDiskScan()
+    }
+
+    func startDiskScan() {
+        guard diskScanTask == nil else { return }
+        diskScanProgress = 0
+        diskScanTask = Task.detached(priority: .utility) {
+            let map = await DiskMapScanner.scan { value in
+                Task { @MainActor [weak self] in
+                    guard let self, self.diskScanTask != nil else { return }
+                    self.diskScanProgress = max(self.diskScanProgress ?? 0, value)
+                }
+            }
+            if let map { DiskMapScanner.saveCache(map) }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if let map { self.diskMap = map }
+                self.diskScanProgress = nil
+                self.diskScanTask = nil
+            }
+        }
+    }
+
+    func cancelDiskScan() {
+        diskScanTask?.cancel()
+    }
+
+    private func subtractFromDiskMap(_ bytes: UInt64, path: String) {
+        guard let map = diskMap else { return }
+        let items = map.items.map { item in
+            item.path == path
+                ? DiskItem(category: item.category, title: item.title, path: item.path, bytes: item.bytes > bytes ? item.bytes - bytes : 0)
+                : item
+        }.sorted { $0.bytes > $1.bytes }
+        diskMap = DiskMap(scannedAt: map.scannedAt, items: items)
+    }
+
+    func reveal(path: String) {
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
     }
 
     /// Lightweight refresh on popover open (~50ms): Mach metrics + native `proc_pid_rusage` MCP/app audit.
@@ -226,7 +508,7 @@ final class AppState: ObservableObject {
             let sched = ScheduleManager.inspectScheduleStatus()
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                self.processAudit = audit
+                self.apply(audit)
                 self.scheduleStatus = sched
                 self.autoCleanEnabled = sched.isLoaded
                 self.launchAtLogin = ScheduleManager.isLoginItemEnabled()
@@ -247,9 +529,11 @@ final class AppState: ObservableObject {
 
         Task.detached(priority: .utility) {
             let scanned = CleanerEngine.scanTargets()
+            let models = ModelLibrary.installed()
             await MainActor.run { [weak self] in
                 guard let self, self.scanGeneration == gen else { return }
                 self.targets = scanned
+                self.models = models
                 self.lastDiskScanDate = Date()
                 if !self.hasInitializedSelection {
                     self.selectedTargetIDs = Set(scanned.filter { $0.defaultSelected && !$0.isBlocked && $0.isNonEmpty }.map(\.id))
@@ -272,18 +556,18 @@ final class AppState: ObservableObject {
         }
     }
 
-    func runConfirmedCleanup() {
+    private func runConfirmedCleanup() {
         let eligible = eligibleSelectedTargets
         guard !isCleaning, !eligible.isEmpty else { return }
-        showCleanConfirmation = false
         isCleaning = true
         statusBanner = nil
         scanGeneration &+= 1 // invalidates any stale in-flight scan!
         let idsToClean = Set(eligible.map(\.id))
+        let confirmed = Dictionary(uniqueKeysWithValues: eligible.map { ($0.id, $0.paths) })
         let lang = language
 
         Task.detached(priority: .userInitiated) {
-            let result = CleanerEngine.clean(targetIDs: idsToClean, dryRun: false, language: lang, modeLabel: "MANUAL")
+            let result = CleanerEngine.clean(targetIDs: idsToClean, confirmed: confirmed, dryRun: false, language: lang, modeLabel: "MANUAL")
             // Only rescan cleaned targets + merge for speed
             let refreshedSubset = CleanerEngine.scanTargets(onlyIDs: idsToClean)
             let newSnap = SystemMetrics.collectQuickSnapshot()
@@ -296,27 +580,26 @@ final class AppState: ObservableObject {
                 self.lastDiskScanDate = Date()
                 let stillEligible = Set(self.targets.filter { !$0.isBlocked && $0.isNonEmpty }.map(\.id))
                 self.selectedTargetIDs = self.selectedTargetIDs.intersection(stillEligible)
-                self.snapshot = newSnap
-                self.previousSwapBytes = newSnap.swapUsedBytes
+                self.record(newSnap)
                 self.recentLogs = logs
 
                 let l = self.l10n
                 if result.hasErrors {
                     let msg = l.t(
-                        "حُرّر \(SystemMetrics.formatBytes(result.displayFreedBytes)) مع أخطاء: \(result.errors.first ?? "")",
+                        "تحرر \(l.bytes(result.displayFreedBytes)) مع أخطاء: \(result.errors.first ?? "")",
                         "Freed \(SystemMetrics.formatBytes(result.displayFreedBytes)) with errors: \(result.errors.first ?? "")"
                     )
                     self.statusBanner = StatusBanner(kind: .error, message: msg)
                 } else if result.displayFreedBytes > 0 {
                     let msg = l.t(
-                        "تم تحرير \(SystemMetrics.formatBytes(result.displayFreedBytes)) بأمان",
-                        "Safely freed \(SystemMetrics.formatBytes(result.displayFreedBytes))"
+                        "تحرر \(l.bytes(result.displayFreedBytes))",
+                        "Freed \(l.bytes(result.displayFreedBytes))"
                     )
                     self.statusBanner = StatusBanner(kind: .success, message: msg)
                 } else if !result.skippedNames.isEmpty {
                     let msg = l.t(
-                        "تم تخطي العناصر النشطة حمايةً لبرامجك",
-                        "Skipped active items to protect running apps"
+                        "لم يُحذف شيء، لأن البرامج المرتبطة بهذه الملفات تعمل الآن",
+                        "Nothing was deleted, because the related apps are running"
                     )
                     self.statusBanner = StatusBanner(kind: .warning, message: msg)
                 } else {

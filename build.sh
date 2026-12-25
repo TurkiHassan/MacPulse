@@ -17,7 +17,8 @@ BACKUP_PATH="$INSTALL_DIR/.$APP_NAME.app.bak"
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 
-echo "Compiling $APP_NAME v2.0 (Swift 6 strict concurrency, arm64 -O)..."
+VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$ROOT/Resources/Info.plist")"
+echo "Compiling $APP_NAME v$VERSION (Swift 6 strict concurrency, arm64 -O)..."
 swiftc \
   -O \
   -swift-version 6 \
@@ -27,15 +28,7 @@ swiftc \
   -framework Foundation \
   -framework Security \
   -framework ServiceManagement \
-  "$ROOT/Sources/SystemMetrics.swift" \
-  "$ROOT/Sources/CleanerEngine.swift" \
-  "$ROOT/Sources/ScheduleManager.swift" \
-  "$ROOT/Sources/L10n.swift" \
-  "$ROOT/Sources/AIAdvisor.swift" \
-  "$ROOT/Sources/AppState.swift" \
-  "$ROOT/Sources/ContentView.swift" \
-  "$ROOT/Sources/MacPulseApp.swift" \
-  "$ROOT/Sources/main.swift" \
+  "$ROOT"/Sources/*.swift \
   -o "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 
 cp "$ROOT/Resources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
@@ -48,6 +41,12 @@ if [ -n "${SIGN_ID:-}" ]; then
 else
   echo "Signing ad-hoc (no Apple Development identity found)"
   codesign --force --deep --sign - "$APP_BUNDLE"
+fi
+
+# ./build.sh --no-install leaves the copy in /Applications alone
+if [ "${1:-}" = "--no-install" ]; then
+  echo "Built: $APP_BUNDLE"
+  exit 0
 fi
 
 # Safe staged atomic-ish install with rollback on failure

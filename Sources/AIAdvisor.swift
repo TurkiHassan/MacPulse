@@ -166,7 +166,12 @@ enum AIAdvisorService {
         }
 
         lines.append("Cleanup Targets (factual):")
-        for t in targets {
+        let projects = targets.filter(\.isProject)
+        if !projects.isEmpty {
+            // Totals only: folder names would reveal what the user is working on
+            lines.append("- project dependency folders (restorable from lock files) | count=\(projects.count) | size=\(SystemMetrics.formatBytes(projects.reduce(0) { $0 + $1.sizeBytes }))")
+        }
+        for t in targets where !t.isProject && t.id != "app_caches" {
             let status: String
             if t.containsGitRepo {
                 status = "contains=.git(blocked)"

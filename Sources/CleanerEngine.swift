@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import Darwin
 
 enum CleanupActionKind: Sendable {
@@ -17,23 +17,40 @@ struct ProcessGuardRule: Sendable {
 
 struct CleanupTarget: Identifiable, Sendable {
     let id: String
-    let paths: [String]
+    var paths: [String]
     let guardRules: [ProcessGuardRule]
     let action: CleanupActionKind
     let defaultSelected: Bool
     let includeInAutoClean: Bool
     let recoveryCostKey: String
+    /// Set for folders found on disk. Fixed targets take their title from `L10n`.
+    var title: String? = nil
+    /// Set when nothing recreates the files by itself: the user has to run this.
+    var restoreCommand: String? = nil
+    var restoreDirectory: String? = nil
     var sizeBytes: UInt64 = 0
     var itemCount: Int = 0
     var activeGuardReason: String? = nil
     var containsGitRepo: Bool = false
+    var containsModels: Bool = false
+    var containsEnvironment: Bool = false
+    var isUnreadable: Bool = false
 
     var isBlocked: Bool {
-        activeGuardReason != nil || containsGitRepo
+        activeGuardReason != nil || containsGitRepo || containsModels || containsEnvironment || isUnreadable
     }
 
     var isNonEmpty: Bool {
         sizeBytes > 0 || itemCount > 0
+    }
+
+    var isProject: Bool { id.hasPrefix(ProjectArtifacts.idPrefix) }
+
+    /// Ready to paste into Terminal.
+    var restoreLine: String? {
+        guard let restoreCommand else { return nil }
+        guard let restoreDirectory else { return restoreCommand }
+        return "cd '\(restoreDirectory.replacingOccurrences(of: "'", with: "'\\''"))' && \(restoreCommand)"
     }
 }
 
@@ -45,6 +62,8 @@ struct CleanLogRecord: Codable, Sendable {
     let cleaned: [String]
     let skipped: [String]
     let errors: [String]
+    /// Missing in records written before 2.2
+    var restore: [String]? = nil
 }
 
 struct CleanResult: Sendable {
@@ -53,6 +72,7 @@ struct CleanResult: Sendable {
     let cleanedNames: [String]
     let skippedNames: [String]
     let errors: [String]
+    var restoreLines: [String] = []
 
     var hasErrors: Bool { !errors.isEmpty }
     var displayFreedBytes: UInt64 {
@@ -111,7 +131,7 @@ enum CleanerEngine {
             ? "/opt/homebrew/bin/uv"
             : "\(home)/.local/bin/uv"
         let uvAction: CleanupActionKind = FileManager.default.isExecutableFile(atPath: uvBin)
-            ? .toolNative(command: uvBin, args: ["cache", "prune"])
+            ? .toolNative(command: uvBin, args: ["cache", "prune", "--cache-dir", "\(home)/.cache/uv"])
             : .removeDirectoryContentsOrItem
         targets.append(CleanupTarget(
             id: "uv_cache",
@@ -239,26 +259,88 @@ enum CleanerEngine {
             recoveryCostKey: "rebuild"
         ))
 
+        // 10. Browsers that a command brings back — OPT-IN ONLY, NEVER in auto-clean
+        targets.append(CleanupTarget(
+            id: "playwright_browsers",
+            paths: ["\(home)/Library/Caches/ms-playwright"],
+            guardRules: [ProcessGuardRule(label: "Playwright", commExact: [], argsContains: ["/ms-playwright/"])],
+            action: .removeDirectoryContentsOrItem,
+            defaultSelected: false,
+            includeInAutoClean: false,
+            recoveryCostKey: "command",
+            restoreCommand: "npx playwright install"
+        ))
+
+        // 11. Caches of apps that are closed — OPT-IN ONLY, NEVER in auto-clean
+        let cachesDir = "\(home)/Library/Caches"
+        targets.append(CleanupTarget(
+            id: "app_caches",
+            paths: DiskMapScanner.subfolders(of: cachesDir).map { "\(cachesDir)/\($0)" }.filter { isAppCachePath($0) && !isAppRunning(bundleID: ($0 as NSString).lastPathComponent) },
+            guardRules: [],
+            action: .removeDirectoryContentsOrItem,
+            defaultSelected: false,
+            includeInAutoClean: false,
+            recoveryCostKey: "regenerate"
+        ))
+
         return targets
+    }
+
+    /// A direct child of ~/Library/Caches that belongs to a third-party app and has no target of its own.
+    static func isAppCachePath(_ path: String) -> Bool {
+        let prefix = "\(homeDir)/Library/Caches/"
+        guard path.hasPrefix(prefix) else { return false }
+        let name = String(path.dropFirst(prefix.count))
+        let lower = name.lowercased()
+        // Apps name their cache after their bundle ID. Any other folder could be someone's own files.
+        guard lower.range(of: #"^(com|org|net|io|app|co|dev|me|ai|de|sa|us|uk|fr|jp|eu|tv)(\.[a-z0-9_-]+){2,}$"#, options: .regularExpression) != nil else { return false }
+        return lower != "com.ardia.browser" // has a target of its own
+            && !["com.apple.", "com.turki.macpulse"].contains { lower.hasPrefix($0) }
+            && !["claude", "anthropic", "t3code", "t3tools", "t3-code"].contains { lower.contains($0) }
+            && !ModelLibrary.isModelPath(path)
+    }
+
+    private static func isAppRunning(bundleID: String) -> Bool {
+        !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty
+    }
+
+    /// Drops the paths in use from a target made of many apps, and blocks any other target that is in use.
+    private static func applyOpenFiles(_ target: CleanupTarget, _ open: OpenFiles?) -> (paths: [String], reason: String?) {
+        guard let open else { return (target.paths, "ps_unavailable") }
+        if target.id == "app_caches" { return (target.paths.filter { open.holder(of: $0) == nil }, nil) }
+        let builder = target.isProject ? target.restoreDirectory.flatMap { open.builder(in: $0) } : nil
+        return (target.paths, builder ?? target.paths.lazy.compactMap { open.holder(of: $0) }.first)
     }
 
     static func scanTargets(onlyIDs: Set<String>? = nil) -> [CleanupTarget] {
         let liveProcs = SystemMetrics.fetchLiveProcesses()
         var targets = buildTargets()
         if let onlyIDs {
-            targets = targets.filter { onlyIDs.contains($0.id) }
+            targets = targets.filter { onlyIDs.contains($0.id) } + onlyIDs.compactMap(ProjectArtifacts.target(forID:))
+        } else {
+            targets += ProjectArtifacts.find()
         }
+        let open = OpenFiles.snapshot()
         for i in targets.indices {
-            targets[i].activeGuardReason = evaluateGuards(targets[i].guardRules, processes: liveProcs)
+            let usage = applyOpenFiles(targets[i], open)
+            targets[i].activeGuardReason = evaluateGuards(targets[i].guardRules, processes: liveProcs) ?? usage.reason
             var totalBytes: UInt64 = 0
             var totalItems = 0
             var hasGit = false
-            for path in targets[i].paths {
+            var kept: [String] = []
+            for path in usage.paths {
                 let stats = directoryStats(atPath: path)
+                // One app with something to protect must not hold back all the others
+                if targets[i].id == "app_caches", stats.isProtected { continue }
+                kept.append(path)
                 totalBytes += stats.bytes
                 totalItems += stats.items
                 if stats.containsGit { hasGit = true }
+                if stats.containsModels { targets[i].containsModels = true }
+                if stats.containsEnvironment, targets[i].id != "uv_cache" { targets[i].containsEnvironment = true }
+                if !stats.isComplete { targets[i].isUnreadable = true }
             }
+            targets[i].paths = kept
             targets[i].sizeBytes = totalBytes
             targets[i].itemCount = totalItems
             targets[i].containsGitRepo = hasGit
@@ -277,10 +359,11 @@ enum CleanerEngine {
         return body()
     }
 
-    static func clean(targetIDs: Set<String>, dryRun: Bool = false, language: AppLanguage = .ar, modeLabel: String = "MANUAL") -> CleanResult {
+    /// `confirmed` holds the folders the user saw, by target ID. Anything that turned up later is left alone.
+    static func clean(targetIDs: Set<String>, confirmed: [String: [String]]? = nil, dryRun: Bool = false, language: AppLanguage = .ar, modeLabel: String = "MANUAL") -> CleanResult {
         let l = L10n(lang: language)
         guard let result = withCleanupLock({
-            performCleanUnlocked(targetIDs: targetIDs, dryRun: dryRun, l: l, modeLabel: modeLabel)
+            performCleanUnlocked(targetIDs: targetIDs, confirmed: confirmed, dryRun: dryRun, l: l, modeLabel: modeLabel)
         }) else {
             return CleanResult(
                 estimatedFreedBytes: 0,
@@ -293,10 +376,13 @@ enum CleanerEngine {
         return result
     }
 
-    private static func performCleanUnlocked(targetIDs: Set<String>, dryRun: Bool, l: L10n, modeLabel: String) -> CleanResult {
+    private static func performCleanUnlocked(targetIDs: Set<String>, confirmed: [String: [String]]?, dryRun: Bool, l: L10n, modeLabel: String) -> CleanResult {
         let beforeFree = SystemMetrics.collectQuickSnapshot().diskFreeBytes
+        // Project folders are looked up again by ID, so one that no longer qualifies is dropped here
         let targets = buildTargets().filter { targetIDs.contains($0.id) }
+            + targetIDs.sorted().compactMap(ProjectArtifacts.target(forID:))
         let fm = FileManager.default
+        var restoreLines: [String] = []
 
         var estimatedFreed: UInt64 = 0
         var cleaned: [String] = []
@@ -310,18 +396,31 @@ enum CleanerEngine {
                 skipped.append("\(l.targetTitle(target)) (\(reason))")
                 continue
             }
+            let usage = applyOpenFiles(target, OpenFiles.snapshot())
+            if let reason = usage.reason {
+                skipped.append("\(l.targetTitle(target)) (\(reason))")
+                continue
+            }
 
             // Compute exact per-path stats and refuse if `.git` exists anywhere inside
-            var targetPathStats: [(path: String, bytes: UInt64, items: Int)] = []
+            var targetPathStats: [(path: String, bytes: UInt64, items: Int, identity: DiskMapScanner.FileIdentity?)] = []
             var totalBytes: UInt64 = 0
             var totalItems = 0
             var hasGit = false
+            var hasModels = false
+            var hasEnvironment = false
+            var isUnreadable = false
+            let seen = confirmed.map { Set($0[target.id] ?? []) }
 
-            for path in target.paths {
+            for path in usage.paths where seen?.contains(path) ?? true {
                 let stats = directoryStats(atPath: path)
+                if target.id == "app_caches", stats.isProtected { continue }
                 if stats.containsGit { hasGit = true }
+                if stats.containsModels { hasModels = true }
+                if stats.containsEnvironment, target.id != "uv_cache" { hasEnvironment = true }
+                if !stats.isComplete { isUnreadable = true }
                 if stats.bytes > 0 || stats.items > 0 {
-                    targetPathStats.append((path, stats.bytes, stats.items))
+                    targetPathStats.append((path, stats.bytes, stats.items, stats.identity))
                     totalBytes += stats.bytes
                     totalItems += stats.items
                 }
@@ -331,9 +430,29 @@ enum CleanerEngine {
                 skipped.append("\(l.targetTitle(target)) (\(l.t("يحتوي مستودع Git", "contains Git repo")))")
                 continue
             }
+            if hasModels {
+                skipped.append("\(l.targetTitle(target)) (\(l.t("فيه نماذج ذكاء اصطناعي", "contains AI models")))")
+                continue
+            }
+            if hasEnvironment {
+                skipped.append("\(l.targetTitle(target)) (\(l.t("فيه بيئة Python", "contains a Python environment")))")
+                continue
+            }
+            if isUnreadable {
+                skipped.append("\(l.targetTitle(target)) (\(l.t("تعذّرت قراءة جزء منه", "part of it cannot be read")))")
+                continue
+            }
             if totalItems == 0 && totalBytes == 0 {
                 continue
             }
+
+            // Measuring a large folder takes seconds, and something may have started using it meanwhile
+            let recheck = applyOpenFiles(target, OpenFiles.snapshot())
+            if let reason = evaluateGuards(target.guardRules, processes: SystemMetrics.fetchLiveProcesses()) ?? recheck.reason {
+                skipped.append("\(l.targetTitle(target)) (\(reason))")
+                continue
+            }
+            targetPathStats.removeAll { !recheck.paths.contains($0.path) }
 
             if dryRun {
                 estimatedFreed += totalBytes
@@ -343,6 +462,10 @@ enum CleanerEngine {
 
             switch target.action {
             case .toolNative(let cmd, let args):
+                guard target.paths.allSatisfy({ isStrictlyAllowedPath($0, forTargetID: target.id) }) else {
+                    errors.append("\(l.targetTitle(target)): \(l.t("مسار محظور أمنياً", "blocked by safety allowlist"))")
+                    continue
+                }
                 let res = SystemMetrics.runProcess(cmd, args: args, timeoutSeconds: 60.0)
                 if res.succeeded {
                     let afterStats = target.paths.reduce(UInt64(0)) { $0 + directoryStats(atPath: $1).bytes }
@@ -356,7 +479,9 @@ enum CleanerEngine {
             case .moveToTrash:
                 var movedBytes: UInt64 = 0
                 for item in targetPathStats {
-                    guard isStrictlyAllowedPath(item.path, forTargetID: target.id) else {
+                    // Same folder as the one just inspected, not another that took its place
+                    guard isStrictlyAllowedPath(item.path, forTargetID: target.id),
+                          item.identity != nil, DiskMapScanner.FileIdentity(item.path) == item.identity else {
                         errors.append("\(l.targetTitle(target)): \(l.t("مسار محظور أمنياً", "blocked by safety allowlist"))")
                         continue
                     }
@@ -375,7 +500,9 @@ enum CleanerEngine {
             case .removeDirectoryContentsOrItem:
                 var removedBytes: UInt64 = 0
                 for item in targetPathStats {
-                    guard isStrictlyAllowedPath(item.path, forTargetID: target.id) else {
+                    // Same folder as the one just inspected, not another that took its place
+                    guard isStrictlyAllowedPath(item.path, forTargetID: target.id),
+                          item.identity != nil, DiskMapScanner.FileIdentity(item.path) == item.identity else {
                         errors.append("\(l.targetTitle(target)): \(l.t("مسار محظور أمنياً", "blocked by safety allowlist"))")
                         continue
                     }
@@ -389,6 +516,7 @@ enum CleanerEngine {
                 if removedBytes > 0 {
                     estimatedFreed += removedBytes
                     cleaned.append("\(l.targetTitle(target)) (\(SystemMetrics.formatBytes(removedBytes)))")
+                    if let line = target.restoreLine { restoreLines.append(line) }
                 }
             }
         }
@@ -401,7 +529,8 @@ enum CleanerEngine {
             actualDiskDeltaBytes: actualDelta,
             cleanedNames: cleaned,
             skippedNames: skipped,
-            errors: errors
+            errors: errors,
+            restoreLines: restoreLines
         )
         appendStructuredLog(result: result, mode: dryRun ? "DRY-RUN" : modeLabel)
         return result
@@ -461,6 +590,7 @@ enum CleanerEngine {
         let standardized = (path as NSString).standardizingPath
 
         // Hard global bans
+        if ModelLibrary.isModelPath(standardized) { return false }
         if standardized.contains("/.t3/") || standardized.contains("/.claude") || standardized.contains("/_npx") {
             return false
         }
@@ -519,6 +649,12 @@ enum CleanerEngine {
             return standardized == "\(home)/.gemini/antigravity/scratch"
         case "xcode_derived":
             return standardized == "\(home)/Library/Developer/Xcode/DerivedData"
+        case "playwright_browsers":
+            return standardized == "\(home)/Library/Caches/ms-playwright"
+        case "app_caches":
+            return isAppCachePath(standardized)
+        case _ where targetID.hasPrefix(ProjectArtifacts.idPrefix):
+            return targetID == ProjectArtifacts.idPrefix + standardized && ProjectArtifacts.target(forPath: standardized) != nil
         default:
             return false
         }
@@ -549,58 +685,42 @@ enum CleanerEngine {
         let bytes: UInt64
         let items: Int
         let containsGit: Bool
+        var containsModels = false
+        var containsEnvironment = false
+        var isComplete = true
+        var identity: DiskMapScanner.FileIdentity? = nil
+
+        var isProtected: Bool { containsGit || containsModels || containsEnvironment || !isComplete }
     }
 
-    /// Walks directory WITHOUT `.skipsPackageDescendants` (so `.app` bundles like Chrome clones are measured!),
-    /// deduplicates hardlinks by inode, and detects `.git` repositories.
     static func directoryStats(atPath path: String) -> DirStats {
+        guard let m = DiskMapScanner.measure(path) else {
+            // A symlink is reported as one item so it stays visible, but its target is never measured
+            var st = stat()
+            let isLink = lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK
+            return DirStats(bytes: 0, items: isLink ? 1 : 0, containsGit: false)
+        }
+        // An empty folder has nothing to clean, even though the folder itself takes a block
+        return m.items == 0 && !isRegularFile(path)
+            ? DirStats(bytes: 0, items: 0, containsGit: false, isComplete: m.isComplete)
+            : DirStats(bytes: m.bytes, items: max(1, m.items), containsGit: m.containsGit, containsModels: m.containsModels,
+                       containsEnvironment: m.containsEnvironment, isComplete: m.isComplete, identity: m.identity)
+    }
+
+    private static func isRegularFile(_ path: String) -> Bool {
         var st = stat()
-        guard lstat(path, &st) == 0 else {
-            return DirStats(bytes: 0, items: 0, containsGit: false)
-        }
-        if (st.st_mode & S_IFMT) == S_IFLNK {
-            return DirStats(bytes: 0, items: 1, containsGit: false)
-        }
-        if (st.st_mode & S_IFMT) != S_IFDIR {
-            let alloc = UInt64(max(0, st.st_blocks)) * 512
-            return DirStats(bytes: alloc, items: 1, containsGit: false)
-        }
+        return lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG
+    }
 
-        let fm = FileManager.default
-        let url = URL(fileURLWithPath: path)
-        guard let enumerator = fm.enumerator(
-            at: url,
-            includingPropertiesForKeys: [.totalFileAllocatedSizeKey, .fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey, .fileResourceIdentifierKey],
-            options: [],
-            errorHandler: nil
-        ) else {
-            return DirStats(bytes: 0, items: 0, containsGit: false)
-        }
-
-        var totalBytes: UInt64 = 0
-        var totalItems = 0
-        var containsGit = false
-        var seenInodes = Set<UInt64>()
-
-        for case let fileURL as URL in enumerator {
-            totalItems += 1
-            if fileURL.lastPathComponent == ".git" {
-                containsGit = true
-            }
-            guard let vals = try? fileURL.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]) else {
-                continue
-            }
-            if vals.isSymbolicLink == true { continue }
-            guard vals.isRegularFile == true else { continue }
-
-            var fst = stat()
-            if lstat(fileURL.path, &fst) == 0 {
-                let key = (UInt64(fst.st_dev) << 32) ^ UInt64(fst.st_ino)
-                if !seenInodes.insert(key).inserted { continue }
-            }
-            totalBytes += UInt64(vals.totalFileAllocatedSize ?? vals.fileSize ?? 0)
-        }
-        return DirStats(bytes: totalBytes, items: totalItems, containsGit: containsGit)
+    /// A `.git` directory, link or `gitdir:` file marks a repository. An empty `.git` file does not:
+    /// `uv` drops one inside its own cache, which used to block that cache from ever being cleaned.
+    /// Neither do the package copies Xcode checks out inside DerivedData, which it downloads again.
+    /// Anything unreadable counts as a repository.
+    static func isRepositoryMarker(_ path: String) -> Bool {
+        if path.hasPrefix("\(homeDir)/Library/Developer/Xcode/DerivedData/"), path.contains("/SourcePackages/checkouts/") { return false }
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return true }
+        return !((st.st_mode & S_IFMT) == S_IFREG && st.st_size == 0)
     }
 
     static var structuredLogPath: String {
@@ -617,7 +737,8 @@ enum CleanerEngine {
             actualDiskDeltaBytes: result.actualDiskDeltaBytes,
             cleaned: result.cleanedNames,
             skipped: result.skippedNames,
-            errors: result.errors
+            errors: result.errors,
+            restore: result.restoreLines.isEmpty ? nil : result.restoreLines
         )
         guard let jsonData = try? JSONEncoder().encode(rec),
               let line = String(data: jsonData, encoding: .utf8) else { return }
@@ -632,6 +753,7 @@ enum CleanerEngine {
             existingLines = Array(existingLines.suffix(80))
         }
         let payload = existingLines.joined(separator: "\n") + "\n"
+        try? FileManager.default.createDirectory(atPath: (structuredLogPath as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
         try? payload.write(toFile: structuredLogPath, atomically: true, encoding: .utf8)
     }
 
